@@ -15,8 +15,8 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import PageShell from '../components/layout/PageShell';
 import { useOrder } from '../context/OrderContext';
-import { prepareSelectedFiles } from '../utils/prepareSelectedFiles';
-import { isApiConfigured, uploadFileToBackend } from '../services/apiService';
+import { prepareAndUploadFiles } from '../utils/prepareSelectedFiles';
+import { isApiConfigured } from '../services/apiService';
 import { formatBusinessHours, getShopOpenStatus } from '../utils/shopHours';
 import shopFront from '../assets/shop-front.png';
 import uploadHero from '../assets/upload-hero.png';
@@ -61,16 +61,8 @@ export default function ShopPage() {
     setPreparing(true);
     setPickerError('');
     try {
-      if (!isApiConfigured()) throw new Error('Backend URL is not configured. Copy .env.example to .env, set the backend target and restart Vite.');
-      const result = await prepareSelectedFiles(selected);
-      const errors = [...result.errors];
-      const uploadedFiles = [];
-      for (const file of result.files) {
-        try {
-          const backendFile = await uploadFileToBackend(file.sourceFile);
-          uploadedFiles.push({ ...file, backendFileId: backendFile.id, backendFileStatus: backendFile.status, backendValidation: backendFile.validation, backendAnalysis: backendFile.analysis, pages: Number(backendFile.analysis?.pageCount) || file.pages });
-        } catch (uploadError) { errors.push(uploadError?.message || `Could not upload ${file.name}.`); }
-      }
+      if (!isApiConfigured()) throw new Error('Backend URL is not configured. Add VITE_API_BASE_URL to .env and restart the frontend.');
+      const { files: uploadedFiles, errors } = await prepareAndUploadFiles(selected);  
       if (errors.length) setPickerError(errors.join(' '));
       if (uploadedFiles.length) {
         addFiles(uploadedFiles);

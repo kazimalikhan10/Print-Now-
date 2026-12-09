@@ -4,8 +4,8 @@ import { useNavigate } from 'react-router-dom';
 import Header from '../components/layout/Header';
 import PageShell from '../components/layout/PageShell';
 import Button from '../components/ui/Button';
-import { useOrder } from '../context/OrderContext';
-import { getSelectedPageCount } from '../utils';
+import { useOrder, mapBackendJobStatus } from '../context/OrderContext';
+import { getBackendPrintJob, isApiConfigured } from '../services/apiService';
 import { mockStatusOrders } from '../data/statusData';
 
 const statusSteps = [
@@ -20,13 +20,17 @@ function normalize(value) {
   return value.trim().toUpperCase();
 }
 
-function findStatusOrder(value, currentOrder, orders) {
+function findLocalStatusOrder(value, currentOrder, orders) {
   const query = normalize(value);
   if (!query) return null;
+  const digits = query.replace(/\D/g, '');
 
-  const storedOrder = currentOrder.job.id && query === currentOrder.job.id.toUpperCase()
-    ? orders.find((item) => item.id === currentOrder.job.id)
-    : null;
+  const storedOrder = orders.find((item) => {
+    const idMatch = String(item.id || '').toUpperCase() === query;
+    const itemDigits = String(item.customer?.phone || '').replace(/\D/g, '');
+    const phoneMatch = digits.length >= 10 && itemDigits === digits;
+    return idMatch || phoneMatch;
+  });
 
   if (storedOrder) {
     return {
@@ -38,13 +42,14 @@ function findStatusOrder(value, currentOrder, orders) {
       files: storedOrder.files?.length || 0,
       pages: storedOrder.pages || 0,
       copies: storedOrder.files?.reduce((sum, file) => sum + (Number(file.copies) || 1), 0) || 0,
+      isMock: String(storedOrder.id || '').startsWith('PN-'),
     };
   }
 
-  const digits = query.replace(/\D/g, '');
-  return mockStatusOrders.find((item) =>
+  const mockMatch = mockStatusOrders.find((item) =>
     item.jobId === query || (digits.length >= 10 && item.phone === digits)
-  ) || null;
+  );
+  return mockMatch ? { ...mockMatch, isMock: true } : null;
 }
 
 export default function StatusPage() {
@@ -52,15 +57,46 @@ export default function StatusPage() {
   const { order, orders } = useOrder();
   const [query, setQuery] = useState('');
   const [searched, setSearched] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [backendResult, setBackendResult] = useState(null);
 
-  const result = useMemo(() => findStatusOrder(query, order, orders), [query, order, orders]);
+  const localResult = useMemo(() => findLocalStatusOrder(query, order, orders), [query, order, orders]);
 
-  const handleSearch = (event) => {
+  const handleSearch = async (event) => {
     event.preventDefault();
+    const raw = query.trim();
+    if (!raw) return;
+    setBackendResult(null);
     setSearched(true);
+
+    const lookupId = localResult && !localResult.isMock ? localResult.jobId : (!localResult && /\D/.test(raw) ? raw : null);
+    if (!lookupId || !isApiConfigured()) return;
+
+    setSearching(true);
+    try {
+      const job = await getBackendPrintJob(lookupId);
+      if (job?.status || job?.printJobId) {
+        const items = Array.isArray(job.items) ? job.items : [];
+        setBackendResult({
+          jobId: job.printJobId || lookupId,
+          phone: localResult?.phone || order.customer.phone,
+          shopName: localResult?.shopName || order.shop.name,
+          shopLocation: localResult?.shopLocation || order.shop.location,
+          status: mapBackendJobStatus(job.status),
+          files: localResult?.files ?? items.length,
+          pages: localResult?.pages ?? items.reduce((sum, item) => sum + (Number(item.pageCount) || 1), 0),
+          copies: localResult?.copies ?? items.reduce((sum, item) => sum + (Number(item.printConfiguration?.copies || item.photoConfiguration?.quantity) || 1), 0),
+          fromBackend: true,
+        });
+      }
+    } catch {
+      // Keep localResult if found; otherwise show "No order found".
+    } finally {
+      setSearching(false);
+    }
   };
 
-  const activeResult = searched ? result : null;
+  const activeResult = searched ? (backendResult || localResult) : null;
   const activeIndex = activeResult
     ? Math.max(0, statusSteps.findIndex((step) => step.key === activeResult.status))
     : -1;
@@ -86,17 +122,18 @@ export default function StatusPage() {
                 onChange={(event) => {
                   setQuery(event.target.value);
                   setSearched(false);
+                  setBackendResult(null);
                 }}
                 placeholder="PN-10482 or 98765 43210"
                 autoComplete="off"
               />
             </div>
-            <Button type="submit" disabled={!query.trim()}>Check</Button>
+            <Button type="submit" disabled={!query.trim() || searching}>{searching ? 'Checking…' : 'Check'}</Button>
           </div>
           <span className="status-search-hint">Use the mobile number you entered while placing the order.</span>
         </form>
 
-        {searched && !activeResult && (
+        {searched && !searching && !activeResult && (
           <div className="status-not-found" role="alert">
             <div className="status-not-found-icon"><Search size={18} /></div>
             <div>
@@ -151,6 +188,12 @@ export default function StatusPage() {
               <p>{activeResult.status === 'action_required' ? 'The shop needs your attention before printing can continue.' : activeResult.status === 'cancelled' ? 'This print request is no longer active.' : statusSteps[activeIndex]?.description}</p>
             </div>
           </section>
+        )}
+
+        {activeResult && !activeResult.isMock && (
+          <button className="status-back-home" type="button" onClick={() => navigate(`/tracking/${encodeURIComponent(activeResult.jobId)}`)}>
+            Open live tracking page
+          </button>
         )}
 
         <button className="status-back-home" type="button" onClick={() => navigate('/')}>

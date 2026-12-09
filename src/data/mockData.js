@@ -78,7 +78,7 @@ export const createFile = ({ name, type, size = 0, pages = 1, preview = null, so
   backendFileStatus,
   backendValidation,
   backendAnalysis,
-  configured: true,
+  configured: type !== 'photo',
   options: type === 'photo'
     ? {
         paperSize: 'A4', orientation: 'portrait', color: 'color', copies: 1, photoSize: 'PASSPORT', photoQuantity: 6, fit: 'fill', rotation: 0, photoLayout: 'sheet',

@@ -5,9 +5,9 @@ import Header from '../components/layout/Header';
 import PageShell from '../components/layout/PageShell';
 import Button from '../components/ui/Button';
 import { useOrder } from '../context/OrderContext';
-import { prepareSelectedFiles } from '../utils/prepareSelectedFiles';
+import { prepareAndUploadFiles } from '../utils/prepareSelectedFiles';
 import { getFilePrintCost, getOrderTotals, getSelectedPageCount } from '../utils';
-import { api, isApiConfigured, uploadFileToBackend } from '../services/apiService';
+import { api, isApiConfigured } from '../services/apiService';
 
 const RAZORPAY_SCRIPT_URL = 'https://checkout.razorpay.com/v1/checkout.js';
 
@@ -16,16 +16,19 @@ function loadRazorpayScript() {
     if (window.Razorpay) { resolve(true); return; }
     const existing = document.querySelector(`script[src="${RAZORPAY_SCRIPT_URL}"]`);
     if (existing) {
-      existing.addEventListener('load', () => resolve(Boolean(window.Razorpay)), { once: true });
-      existing.addEventListener('error', () => resolve(false), { once: true });
-      if (window.Razorpay) resolve(true);
-      return;
+      if (existing.dataset.loaded === 'true') { resolve(Boolean(window.Razorpay)); return; }
+      if (existing.dataset.failed === 'true') { existing.remove(); }
+      else {
+        existing.addEventListener('load', () => resolve(Boolean(window.Razorpay)), { once: true });
+        existing.addEventListener('error', () => resolve(false), { once: true });
+        return;
+      }
     }
     const script = document.createElement('script');
     script.src = RAZORPAY_SCRIPT_URL;
     script.async = true;
-    script.onload = () => resolve(Boolean(window.Razorpay));
-    script.onerror = () => resolve(false);
+    script.onload = () => { script.dataset.loaded = 'true'; resolve(Boolean(window.Razorpay)); };
+    script.onerror = () => { script.dataset.failed = 'true'; resolve(false); };
     document.body.appendChild(script);
   });
 }
@@ -97,19 +100,7 @@ export default function CheckoutPage() {
     setAddingFiles(true); setError('');
     try {
       if (!isApiConfigured()) throw new Error('Backend URL is not configured. Add VITE_API_BASE_URL to .env and restart the frontend.');
-      const result = await prepareSelectedFiles(selected);
-      const uploadErrors = [...result.errors];
-      const uploadedFiles = [];
-      for (const file of result.files) {
-        try {
-          if (file.type === 'photo') {
-            uploadedFiles.push({ ...file, backendFileId: null, backendFileStatus: null, backendValidation: null, backendAnalysis: null, configured: false });
-            continue;
-          }
-          const backendFile = await uploadFileToBackend(file.sourceFile);
-          uploadedFiles.push({ ...file, backendFileId: backendFile.id, backendFileStatus: backendFile.status, backendValidation: backendFile.validation, backendAnalysis: backendFile.analysis, pages: Number(backendFile.analysis?.pageCount) || file.pages, configured: true });
-        } catch (uploadError) { uploadErrors.push(uploadError?.message || `Could not upload ${file.name}.`); }
-      }
+      const { files: uploadedFiles, errors: uploadErrors } = await prepareAndUploadFiles(selected);
       if (uploadedFiles.length) addFiles(uploadedFiles);
       if (uploadErrors.length) setError(uploadErrors.join(' '));
     }
@@ -124,8 +115,10 @@ export default function CheckoutPage() {
       const payment = await api.payments.get(paymentId);
       const status = String(payment?.status || '').toUpperCase();
       if (status === 'SUCCESSFUL') return payment;
-      if (['REJECTED', 'CANCELLED'].includes(status)) {
-        throw new Error(`The payment is ${status.toLowerCase()}. Please contact the shop if money was deducted.`);
+      if (['REJECTED', 'FAILED', 'CANCELLED'].includes(status)) {
+        setPendingOnlinePayment(null);
+        setPaymentMessage('');
+        throw new Error(`The payment was ${status.toLowerCase()}. Please try again or choose another payment method.`);
       }
       if (attempt < attempts - 1) await wait(1800);
     }
@@ -152,7 +145,7 @@ export default function CheckoutPage() {
     setPaymentMessage('Checking the verified payment status…');
     try {
       const payment = await confirmPaymentWithBackend(pendingOnlinePayment.paymentId, 18);
-      if (payment?.status === 'SUCCESSFUL') {
+      if (String(payment?.status || '').toUpperCase() === 'SUCCESSFUL') {
         finishPaidOrder(payment, pendingOnlinePayment.jobId, pendingOnlinePayment.paymentId);
         return;
       }
@@ -174,7 +167,9 @@ export default function CheckoutPage() {
     setError('');
     setSubmitting(true);
     try {
-      const { jobId } = await createPrintJob();
+      const { jobId, backendJob } = await createPrintJob();
+      const jobTotal = Number(backendJob?.pricing?.totalAmount);
+      if (Number.isFinite(jobTotal)) setServerAmount(jobTotal);
       const customer = { name: order.customer.name.trim(), phone: order.customer.phone.trim(), email: order.customer.email.trim() };
 
       if (paymentMethod === 'shop') {
@@ -214,7 +209,7 @@ export default function CheckoutPage() {
 
       setPaymentMessage('Payment response received. Verifying it securely with the backend…');
       const payment = await confirmPaymentWithBackend(pending.paymentId, 18);
-      if (payment?.status === 'SUCCESSFUL') {
+      if (String(payment?.status || '').toUpperCase() === 'SUCCESSFUL') {
         finishPaidOrder(payment, jobId, pending.paymentId);
       } else {
         setPaymentMessage('Razorpay returned a response, but the backend has not confirmed the payment yet. Please check the status before retrying.');
@@ -247,11 +242,13 @@ export default function CheckoutPage() {
             {order.files.map((file) => {
               const isPhoto = file.type === 'photo';
               const selectedPages = isPhoto ? 1 : getSelectedPageCount(file);
+              const invalidRange = !isPhoto && file.options?.pageSelection === 'custom' && selectedPages < 1;
+              const needsAction = !file.configured || invalidRange;
               return (
-                <article key={file.id} className="overflow-hidden rounded-xl border border-[#e9eaf1] bg-white">
+                <article key={file.id} className={`overflow-hidden rounded-xl border bg-white ${needsAction ? 'border-[#f0c36d]' : 'border-[#e9eaf1]'}`}>
                   <div className="flex items-center gap-3 p-3">
                     <div className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${isPhoto ? 'bg-[#fff0f5] text-[#e83e75]' : 'bg-[#eef0ff] text-[#4b43e8]'}`}>{isPhoto ? <ImageIcon size={19}/> : <FileText size={19}/>}</div>
-                    <div className="min-w-0 flex-1 text-left"><strong className="block truncate text-sm">{file.name}</strong><span className="mt-1 block text-[.68rem] text-[#7d879e]">{isPhoto ? `${file.options.photoQuantity || 6} photos · ${file.options.imageWidthMm || 35} × ${file.options.imageHeightMm || 45} mm · A4 PDF` : `${selectedPages}/${file.pages} pages · ${file.options.paperSize} · ${file.options.copies} copies`}</span></div>
+                    <div className="min-w-0 flex-1 text-left"><strong className="block truncate text-sm">{file.name}</strong><span className="mt-1 block text-[.68rem] text-[#7d879e]">{isPhoto ? `${file.options.photoQuantity || 6} photos · ${file.options.imageWidthMm || 35} × ${file.options.imageHeightMm || 45} mm · A4 PDF` : `${selectedPages}/${file.pages} pages · ${file.options.paperSize} · ${file.options.copies} copies`}</span>{needsAction && <span className="mt-1 inline-block rounded-md bg-[#fff6e5] px-2 py-0.5 text-[.64rem] font-semibold text-[#9a5b13]">{invalidRange ? 'Check custom page range' : isPhoto ? 'Crop & create A4 sheet required' : 'Configuration required'}</span>}</div>
                     <strong className="shrink-0 text-sm">₹{getFilePrintCost(file, pricing)}</strong>
                     <button type="button" disabled={submitting || filesLocked} onClick={() => navigate(`/configure/${file.id}`, { state: { returnTo: '/checkout' } })} className="shrink-0 rounded-lg bg-[#f4f3ff] px-3 py-2 text-xs font-bold text-[#4b43e8]">{isPhoto && !file.backendFileId ? 'Crop photo' : 'Edit'}</button>
                     <button type="button" disabled={submitting || filesLocked} onClick={() => removeFile(file.id)} className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-[#9a5260] hover:bg-[#fff1f2] disabled:opacity-40" aria-label={`Remove ${file.name}`}><Trash2 size={16}/></button>
@@ -304,7 +301,7 @@ export default function CheckoutPage() {
           </section>
 
           {error && <p role="alert" className="rounded-xl bg-[#fff1f2] p-3 text-sm text-[#b42336]">{error}</p>}
-          <div className="sticky bottom-2 z-20 rounded-2xl border border-[#e7e8ef] bg-white/95 p-3 shadow-[0_8px_28px_rgba(30,36,70,.12)] backdrop-blur"><div className="mb-2 flex items-center justify-between"><span className="text-sm text-[#70778a]">{serverAmount != null ? 'Amount payable' : 'Estimated total'}</span><strong className="text-lg">₹{serverAmount != null ? serverAmount : totals.total}</strong></div><Button type="submit" className="w-full" disabled={submitting || !allConfigured || Boolean(pendingOnlinePayment && paymentMethod === 'shop')}>{submitting ? <><LoaderCircle size={17} className="animate-spin"/> Processing…</> : paymentMethod === 'online' ? `Continue to Pay · ₹${serverAmount != null ? serverAmount : totals.total}` : 'Place Order · Pay at Shop'}</Button></div>
+          <div className="sticky bottom-2 z-20 rounded-2xl border border-[#e7e8ef] bg-white/95 p-3 shadow-[0_8px_28px_rgba(30,36,70,.12)] backdrop-blur">{!allConfigured && <p className="mb-2 text-xs font-medium text-[#9a5b13]">Complete cropping for each photo (or check custom page ranges) before continuing.</p>}<div className="mb-2 flex items-center justify-between"><span className="text-sm text-[#70778a]">{serverAmount != null ? 'Amount payable' : 'Estimated total'}</span><strong className="text-lg">₹{serverAmount != null ? serverAmount : totals.total}</strong></div><Button type="submit" className="w-full" disabled={submitting || !allConfigured || Boolean(pendingOnlinePayment && paymentMethod === 'shop')}>{submitting ? <><LoaderCircle size={17} className="animate-spin"/> Processing…</> : paymentMethod === 'online' ? `Continue to Pay · ₹${serverAmount != null ? serverAmount : totals.total}` : 'Place Order · Pay at Shop'}</Button></div>
         </form>
       </PageShell>
     </>
